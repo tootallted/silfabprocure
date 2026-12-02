@@ -23,6 +23,49 @@ create table if not exists procure.app_user (
   email    text primary key check (email = lower(email)),
   added_at timestamptz not null default now()
 );
+-- Role: read = view only; operate = also create and edit POs; admin = also manage users and limits.
+-- Level (0-100) decides what someone may approve, through procure.approval_limit.
+-- People already on the list when roles arrived keep what they could do before (operate).
+alter table procure.app_user add column if not exists role text not null default 'operate';
+alter table procure.app_user add column if not exists level integer not null default 0;
+alter table procure.app_user alter column role set default 'read';
+do $$
+begin
+  if not exists (select 1 from pg_constraint where conname = 'app_user_role_check' and conrelid = 'procure.app_user'::regclass) then
+    alter table procure.app_user add constraint app_user_role_check check (role in ('admin', 'operate', 'read'));
+  end if;
+  if not exists (select 1 from pg_constraint where conname = 'app_user_level_check' and conrelid = 'procure.app_user'::regclass) then
+    alter table procure.app_user add constraint app_user_level_check check (level between 0 and 100);
+  end if;
+end $$;
+-- If nobody is an admin yet, the longest-standing user becomes one, so someone can open the Admin page.
+update procure.app_user set role = 'admin'
+where email = (select email from procure.app_user order by added_at, email limit 1)
+  and not exists (select 1 from procure.app_user where role = 'admin');
+
+-- Append-only log of every change to users and approval limits.
+create table if not exists procure.admin_change (
+  id         bigint generated always as identity primary key,
+  changed_at timestamptz not null default clock_timestamp(),
+  changed_by text not null,
+  entity     text not null check (entity in ('user', 'approval_limits')),
+  entity_key text,
+  action     text not null check (action in ('add', 'update', 'remove')),
+  old_value  jsonb,
+  new_value  jsonb
+);
+
+-- Approval limits by level. Someone may approve a PO whose total is at most the highest
+-- max_amount among the rows their level reaches (min_level <= level). null = no limit.
+-- Below the lowest min_level, they may not approve at all.
+create table if not exists procure.approval_limit (
+  min_level  integer primary key check (min_level between 0 and 100),
+  max_amount numeric(20,2) check (max_amount is null or max_amount >= 0)
+);
+insert into procure.approval_limit (min_level, max_amount)
+select * from (values (32, 5000.00), (35, 20000.00), (40, null::numeric)) v(min_level, max_amount)
+where not exists (select 1 from procure.approval_limit)
+  and not exists (select 1 from procure.admin_change where entity = 'approval_limits');
 
 create table if not exists procure.purchase_order (
   id             bigint primary key,
@@ -143,7 +186,7 @@ do $$
 declare t text;
 begin
   foreach t in array array['changeset', 'purchase_order_version', 'purchase_order_line_version',
-                           'audit_field_change', 'changeset_seal'] loop
+                           'audit_field_change', 'changeset_seal', 'admin_change'] loop
     execute format('drop trigger if exists append_only on procure.%I', t);
     execute format('create trigger append_only before update or delete on procure.%I
                     for each row execute function procure.reject_change()', t);
@@ -175,6 +218,45 @@ begin
   end if;
   return v_email;
 end $$;
+
+create or replace function procure.role_rank(p_role text) returns int
+language sql immutable set search_path = '' as $$
+  select case p_role when 'read' then 1 when 'operate' then 2 when 'admin' then 3 else 0 end
+$$;
+
+-- Like require_actor, and the user's role must be at least p_min. The 'role' detail tells the
+-- page this is a permission problem, not a missing account.
+create or replace function procure.require_role(p_min text) returns text
+language plpgsql stable security definer set search_path = '' as $$
+declare v_email text := procure.require_actor(); v_role text;
+begin
+  select role into v_role from procure.app_user where email = v_email;
+  if procure.role_rank(v_role) < procure.role_rank(p_min) then
+    perform procure.fail(403, case p_min
+      when 'admin' then 'Only administrators can do that.'
+      else 'You have Read access. Ask an administrator for Operate access to create or edit purchase orders.' end, 'role');
+  end if;
+  return v_email;
+end $$;
+
+-- What someone at this level may approve: { can_approve, max_amount } (max_amount null = no limit).
+create or replace function procure.approval_for(p_level int) returns jsonb
+language sql stable set search_path = '' as $$
+  select case
+    when not exists (select 1 from procure.approval_limit where min_level <= p_level)
+      then jsonb_build_object('can_approve', false, 'max_amount', 0)
+    when exists (select 1 from procure.approval_limit where min_level <= p_level and max_amount is null)
+      then jsonb_build_object('can_approve', true, 'max_amount', null)
+    else jsonb_build_object('can_approve', true, 'max_amount',
+      (select max(max_amount) from procure.approval_limit where min_level <= p_level))
+  end
+$$;
+
+create or replace function procure.log_admin(p_by text, p_entity text, p_key text, p_action text, p_old jsonb, p_new jsonb)
+returns void language sql volatile set search_path = '' as $$
+  insert into procure.admin_change (changed_by, entity, entity_key, action, old_value, new_value)
+  values (p_by, p_entity, p_key, p_action, p_old, p_new)
+$$;
 
 create or replace function procure.clean_text(p_value text, p_field text, p_required boolean, p_max int) returns text
 language plpgsql immutable set search_path = '' as $$
@@ -290,7 +372,7 @@ end $$;
 create or replace function public.po_create(p jsonb) returns jsonb
 language plpgsql volatile security definer set search_path = '' set timezone to 'UTC' as $$
 declare
-  v_actor text := procure.require_actor();
+  v_actor text := procure.require_role('operate');
   v_name text; v_eff date; v_note text; v_lines jsonb;
   v_ts timestamptz; v_id bigint; v_po_number text; v_cs bigint;
   v_line jsonb; v_i int := 0; v_line_id bigint;
@@ -350,7 +432,7 @@ end $$;
 create or replace function public.po_update(p_id bigint, p jsonb) returns jsonb
 language plpgsql volatile security definer set search_path = '' set timezone to 'UTC' as $$
 declare
-  v_actor text := procure.require_actor();
+  v_actor text := procure.require_role('operate');
   v_po procure.purchase_order;
   v_cur procure.purchase_order_line;
   v_name text; v_eff date; v_note text;
@@ -602,13 +684,144 @@ begin
   return jsonb_build_object('ok', true, 'count', v_count, 'head', v_prev);
 end $$;
 
--- Who am I, and am I on the allow-list? (Never raises, so the page can explain access.)
+-- Who am I, am I on the allow-list, and with what role, level and approval limit?
+-- (Never raises, so the page can explain access.)
 create or replace function public.po_whoami() returns jsonb
 language sql stable security definer set search_path = '' as $$
+  with me as (select lower(nullif(auth.jwt() ->> 'email', '')) as email)
   select jsonb_build_object(
-    'email', lower(nullif(auth.jwt() ->> 'email', '')),
-    'allowed', exists (select 1 from procure.app_user u where u.email = lower(nullif(auth.jwt() ->> 'email', ''))))
+    'email', me.email,
+    'allowed', u.email is not null,
+    'role', u.role,
+    'level', u.level,
+    'approval', case when u.email is not null then procure.approval_for(u.level) end)
+  from me left join procure.app_user u on u.email = me.email
 $$;
+
+-- ---------------------------------------------------------------------
+-- API: administration (admins only). Every change is written to procure.admin_change.
+-- ---------------------------------------------------------------------
+create or replace function procure.assert_other_admin(p_email text) returns void
+language plpgsql stable set search_path = '' as $$
+begin
+  if not exists (select 1 from procure.app_user where role = 'admin' and email <> p_email) then
+    perform procure.fail(400, 'There must always be at least one administrator. Make someone else an Admin first.');
+  end if;
+end $$;
+
+create or replace function public.po_admin_get() returns jsonb
+language plpgsql stable security definer set search_path = '' set timezone to 'UTC' as $$
+begin
+  perform procure.require_role('admin');
+  return jsonb_build_object(
+    'users', (select coalesce(jsonb_agg(jsonb_build_object(
+                'email', u.email, 'role', u.role, 'level', u.level, 'added_at', u.added_at,
+                'approval', procure.approval_for(u.level)) order by u.email), '[]'::jsonb)
+              from procure.app_user u),
+    'limits', (select coalesce(jsonb_agg(jsonb_build_object('min_level', l.min_level, 'max_amount', l.max_amount)
+                order by l.min_level), '[]'::jsonb)
+               from procure.approval_limit l),
+    'log', (select coalesce(jsonb_agg(to_jsonb(a) order by a.id desc), '[]'::jsonb)
+            from (select * from procure.admin_change order by id desc limit 200) a));
+end $$;
+
+-- p: { mode: 'add' | 'update', email, role, level }
+create or replace function public.po_admin_save_user(p jsonb) returns jsonb
+language plpgsql volatile security definer set search_path = '' set timezone to 'UTC' as $$
+declare
+  v_actor text := procure.require_role('admin');
+  v_mode text := coalesce(p ->> 'mode', 'update');
+  v_email text := lower(btrim(coalesce(p ->> 'email', '')));
+  v_role text := p ->> 'role';
+  v_level int;
+  v_old procure.app_user;
+begin
+  perform pg_advisory_xact_lock(hashtext('procure.admin'));
+  if v_email !~ '^[^@\s]+@[^@\s]+\.[^@\s]+$' or length(v_email) > 254 then
+    perform procure.fail(400, 'Enter a valid email address.');
+  end if;
+  if v_role is null or v_role not in ('admin', 'operate', 'read') then
+    perform procure.fail(400, 'Role must be Admin, Operate or Read.');
+  end if;
+  if coalesce(p ->> 'level', '') !~ '^\s*\d{1,3}\s*$' or (p ->> 'level')::int > 100 then
+    perform procure.fail(400, 'Level must be a whole number from 0 to 100.');
+  end if;
+  v_level := (p ->> 'level')::int;
+
+  select * into v_old from procure.app_user where email = v_email;
+  if v_mode = 'add' then
+    if found then perform procure.fail(409, v_email || ' is already on the list.'); end if;
+    insert into procure.app_user (email, role, level) values (v_email, v_role, v_level);
+    perform procure.log_admin(v_actor, 'user', v_email, 'add', null,
+                              jsonb_build_object('role', v_role, 'level', v_level));
+    return jsonb_build_object('changed', true);
+  end if;
+
+  if not found then perform procure.fail(404, v_email || ' is not on the list.'); end if;
+  if v_old.role = v_role and v_old.level = v_level then return jsonb_build_object('changed', false); end if;
+  if v_old.role = 'admin' and v_role <> 'admin' then perform procure.assert_other_admin(v_email); end if;
+  update procure.app_user set role = v_role, level = v_level where email = v_email;
+  perform procure.log_admin(v_actor, 'user', v_email, 'update',
+                            jsonb_build_object('role', v_old.role, 'level', v_old.level),
+                            jsonb_build_object('role', v_role, 'level', v_level));
+  return jsonb_build_object('changed', true);
+end $$;
+
+create or replace function public.po_admin_remove_user(p_email text) returns jsonb
+language plpgsql volatile security definer set search_path = '' set timezone to 'UTC' as $$
+declare
+  v_actor text := procure.require_role('admin');
+  v_old procure.app_user;
+begin
+  perform pg_advisory_xact_lock(hashtext('procure.admin'));
+  select * into v_old from procure.app_user where email = lower(btrim(coalesce(p_email, '')));
+  if not found then perform procure.fail(404, coalesce(p_email, '') || ' is not on the list.'); end if;
+  if v_old.role = 'admin' then perform procure.assert_other_admin(v_old.email); end if;
+  delete from procure.app_user where email = v_old.email;
+  perform procure.log_admin(v_actor, 'user', v_old.email, 'remove',
+                            jsonb_build_object('role', v_old.role, 'level', v_old.level), null);
+  return jsonb_build_object('changed', true);
+end $$;
+
+-- Replace the whole set of approval limits. p: { limits: [{ min_level, max_amount (null/'' = no limit) }] }
+create or replace function public.po_admin_save_limits(p jsonb) returns jsonb
+language plpgsql volatile security definer set search_path = '' set timezone to 'UTC' as $$
+declare
+  v_actor text := procure.require_role('admin');
+  v_old jsonb; v_new jsonb := '[]'::jsonb;
+  v_row jsonb; v_lvl int; v_amt numeric; v_seen int[] := '{}';
+begin
+  perform pg_advisory_xact_lock(hashtext('procure.admin'));
+  if p is null or jsonb_typeof(p -> 'limits') <> 'array' then perform procure.fail(400, 'limits must be a list'); end if;
+  if jsonb_array_length(p -> 'limits') > 20 then perform procure.fail(400, 'At most 20 approval limits.'); end if;
+  for v_row in select value from jsonb_array_elements(p -> 'limits') loop
+    if coalesce(v_row ->> 'min_level', '') !~ '^\s*\d{1,3}\s*$' or (v_row ->> 'min_level')::int > 100 then
+      perform procure.fail(400, 'Each level must be a whole number from 0 to 100.');
+    end if;
+    v_lvl := (v_row ->> 'min_level')::int;
+    if v_lvl = any(v_seen) then perform procure.fail(400, 'Level ' || v_lvl || ' is listed twice.'); end if;
+    v_seen := v_seen || v_lvl;
+    if nullif(btrim(coalesce(v_row ->> 'max_amount', '')), '') is null then
+      v_amt := null;
+    elsif btrim(v_row ->> 'max_amount') ~ '^\d{1,15}(\.\d{1,2})?$' then
+      v_amt := btrim(v_row ->> 'max_amount')::numeric;
+    else
+      perform procure.fail(400, 'Level ' || v_lvl || ': the amount must be a number with up to 2 decimals, or blank for no limit.');
+    end if;
+    v_new := v_new || jsonb_build_object('min_level', v_lvl, 'max_amount', v_amt);
+  end loop;
+
+  select coalesce(jsonb_agg(jsonb_build_object('min_level', min_level, 'max_amount', max_amount) order by min_level), '[]'::jsonb)
+  into v_old from procure.approval_limit;
+  select coalesce(jsonb_agg(x order by (x ->> 'min_level')::int), '[]'::jsonb) into v_new from jsonb_array_elements(v_new) x;
+  if v_old = v_new then return jsonb_build_object('changed', false); end if;
+
+  delete from procure.approval_limit;
+  insert into procure.approval_limit (min_level, max_amount)
+  select (x ->> 'min_level')::int, (x ->> 'max_amount')::numeric from jsonb_array_elements(v_new) x;
+  perform procure.log_admin(v_actor, 'approval_limits', null, 'update', v_old, v_new);
+  return jsonb_build_object('changed', true);
+end $$;
 
 -- ---------------------------------------------------------------------
 -- Lock down: no direct table access through the API, only the po_* functions,
@@ -622,6 +835,8 @@ alter table procure.purchase_order_version      enable row level security;
 alter table procure.purchase_order_line_version enable row level security;
 alter table procure.audit_field_change          enable row level security;
 alter table procure.changeset_seal              enable row level security;
+alter table procure.admin_change                enable row level security;
+alter table procure.approval_limit              enable row level security;
 
 revoke all on schema procure from public, anon, authenticated;
 revoke all on all tables in schema procure from public, anon, authenticated;
@@ -642,7 +857,15 @@ grant execute on function public.po_timeline()                  to authenticated
 grant execute on function public.po_verify_audit()              to authenticated;
 grant execute on function public.po_whoami()                    to authenticated;
 
+revoke all on function public.po_admin_get()                    from public, anon;
+revoke all on function public.po_admin_save_user(jsonb)         from public, anon;
+revoke all on function public.po_admin_remove_user(text)        from public, anon;
+revoke all on function public.po_admin_save_limits(jsonb)       from public, anon;
+grant execute on function public.po_admin_get()                 to authenticated;
+grant execute on function public.po_admin_save_user(jsonb)      to authenticated;
+grant execute on function public.po_admin_remove_user(text)     to authenticated;
+grant execute on function public.po_admin_save_limits(jsonb)    to authenticated;
+
 -- ---------------------------------------------------------------------
--- Give someone access (run separately, once per person):
---   insert into procure.app_user (email) values ('person@example.com');
+-- Manage people on the Admin page, or on the server PC with:  npm run users
 -- ---------------------------------------------------------------------

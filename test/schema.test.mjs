@@ -24,7 +24,7 @@ async function fresh(email = 'buyer@example.com') {
   await db.exec(SUPABASE_STUBS);
   await db.exec(schema);
   await db.exec(schema); // re-running must be safe
-  await db.query("insert into procure.app_user (email) values ('buyer@example.com')");
+  await db.query("insert into procure.app_user (email, role) values ('buyer@example.com', 'operate')");
   await signIn(db, email);
   return db;
 }
@@ -172,7 +172,7 @@ test('access: sign-in and allow-list required; tables not reachable by API roles
   await rejects(call(db, 'po_list', [null]), 'PT401');
   await signIn(db, 'stranger@example.com');
   await rejects(call(db, 'po_list', [null]), 'PT403');
-  assert.deepEqual(await call(db, 'po_whoami'), { email: 'stranger@example.com', allowed: false });
+  assert.deepEqual(await call(db, 'po_whoami'), { email: 'stranger@example.com', allowed: false, role: null, level: null, approval: null });
   await signIn(db, 'Buyer@Example.com');
   assert.equal((await call(db, 'po_whoami')).allowed, true);
 
@@ -205,4 +205,91 @@ test('history is append-only and the hash chain detects tampering', async () => 
   await db.query("update procure.purchase_order_version set name = 'hacked' where version = 1");
   const bad = await call(db, 'po_verify_audit');
   assert.deepEqual([bad.ok, bad.broken_at_changeset], [false, 1]);
+});
+
+// ---------- roles, levels, approval limits, admin ----------
+const saveUser = (db, p) => call(db, 'po_admin_save_user', [JSON.stringify(p)]);
+const saveLimits = (db, limits) => call(db, 'po_admin_save_limits', [JSON.stringify({ limits })]);
+
+async function withAdmin() {
+  const db = await fresh('boss@example.com');
+  await db.query("insert into procure.app_user (email, role, level) values ('boss@example.com', 'admin', 40)");
+  return db;
+}
+
+test('roles: read can view only, operate can edit, only admins administer', async () => {
+  const db = await withAdmin();
+  await create(db, { name: 'P', lines: [{ quantity: 1, unit_cost: 1 }] });
+  await saveUser(db, { mode: 'add', email: 'Viewer@Example.com', role: 'read', level: 0 });
+
+  await signIn(db, 'viewer@example.com');
+  assert.equal((await call(db, 'po_list', [null])).length, 1);
+  await rejects(create(db, { name: 'x', lines: [{ quantity: 1, unit_cost: 1 }] }), 'PT403', /Read access/);
+  await rejects(call(db, 'po_admin_get'), 'PT403', /administrators/);
+  await rejects(saveUser(db, { mode: 'update', email: 'viewer@example.com', role: 'admin', level: 0 }), 'PT403');
+
+  await signIn(db, 'buyer@example.com'); // operate
+  await create(db, { name: 'y', lines: [{ quantity: 1, unit_cost: 1 }] });
+  await rejects(call(db, 'po_admin_get'), 'PT403');
+});
+
+test('approval limits by level, as seeded', async () => {
+  const db = await withAdmin();
+  const limitFor = async (level) => (await db.query('select procure.approval_for($1) v', [level])).rows[0].v;
+  assert.deepEqual(await limitFor(31), { can_approve: false, max_amount: 0 });
+  assert.deepEqual(await limitFor(32), { can_approve: true, max_amount: 5000 });
+  assert.deepEqual(await limitFor(34), { can_approve: true, max_amount: 5000 });
+  assert.deepEqual(await limitFor(35), { can_approve: true, max_amount: 20000 });
+  assert.deepEqual(await limitFor(40), { can_approve: true, max_amount: null });
+  assert.deepEqual((await call(db, 'po_whoami')).approval, { can_approve: true, max_amount: null });
+
+  await saveLimits(db, [{ min_level: 32, max_amount: '5000' }, { min_level: 35, max_amount: 20000 }, { min_level: 38, max_amount: '100000.00' }, { min_level: 40, max_amount: '' }]);
+  assert.deepEqual(await limitFor(39), { can_approve: true, max_amount: 100000 });
+  assert.equal((await saveLimits(db, [{ min_level: 40, max_amount: null }, { min_level: 32, max_amount: 5000 }, { min_level: 35, max_amount: 20000 }, { min_level: 38, max_amount: 100000 }])).changed, false);
+  await rejects(saveLimits(db, [{ min_level: 32, max_amount: 1 }, { min_level: 32, max_amount: 2 }]), 'PT400', /twice/);
+  await rejects(saveLimits(db, [{ min_level: 101, max_amount: 1 }]), 'PT400', /0 to 100/);
+  await rejects(saveLimits(db, [{ min_level: 30, max_amount: '-5' }]), 'PT400', /amount/);
+
+  // Re-running the schema does not re-seed limits an admin has changed (even to none).
+  await saveLimits(db, []);
+  await db.exec(schema);
+  assert.equal((await call(db, 'po_admin_get')).limits.length, 0);
+});
+
+test('admin: add, update, remove users; last admin protected; changes logged append-only', async () => {
+  const db = await withAdmin();
+  await saveUser(db, { mode: 'add', email: 'op@example.com', role: 'operate', level: 35 });
+  await rejects(saveUser(db, { mode: 'add', email: 'op@example.com', role: 'read', level: 0 }), 'PT409');
+  await rejects(saveUser(db, { mode: 'add', email: 'not-an-email', role: 'read', level: 0 }), 'PT400', /email/);
+  await rejects(saveUser(db, { mode: 'add', email: 'x@example.com', role: 'boss', level: 0 }), 'PT400', /Role/);
+  await rejects(saveUser(db, { mode: 'add', email: 'x@example.com', role: 'read', level: 101 }), 'PT400', /Level/);
+  await rejects(saveUser(db, { mode: 'update', email: 'nobody@example.com', role: 'read', level: 0 }), 'PT404');
+  assert.equal((await saveUser(db, { mode: 'update', email: 'op@example.com', role: 'operate', level: 35 })).changed, false);
+  await saveUser(db, { mode: 'update', email: 'op@example.com', role: 'operate', level: 40 });
+
+  await rejects(saveUser(db, { mode: 'update', email: 'boss@example.com', role: 'read', level: 40 }), 'PT400', /at least one administrator/);
+  await rejects(call(db, 'po_admin_remove_user', ['boss@example.com']), 'PT400', /at least one administrator/);
+  await call(db, 'po_admin_remove_user', ['op@example.com']);
+
+  const a = await call(db, 'po_admin_get');
+  assert.deepEqual(a.users.map((u) => [u.email, u.role, u.level]), [['boss@example.com', 'admin', 40], ['buyer@example.com', 'operate', 0]]);
+  assert.deepEqual(a.log.map((l) => [l.action, l.entity_key, l.changed_by]), [
+    ['remove', 'op@example.com', 'boss@example.com'], ['update', 'op@example.com', 'boss@example.com'], ['add', 'op@example.com', 'boss@example.com'],
+  ]);
+  assert.deepEqual([a.log[1].old_value, a.log[1].new_value], [{ role: 'operate', level: 35 }, { role: 'operate', level: 40 }]);
+  await assert.rejects(db.query('delete from procure.admin_change'), /append-only/);
+  await assert.rejects(db.query("update procure.admin_change set changed_by = 'x'"), /append-only/);
+});
+
+test('upgrade: existing users keep operate access, and the first one becomes admin', async () => {
+  const db = new PGlite();
+  await db.exec(SUPABASE_STUBS);
+  await db.exec(`create schema procure;
+    create table procure.app_user (email text primary key check (email = lower(email)), added_at timestamptz not null default now());
+    insert into procure.app_user values ('first@example.com', '2026-01-01'), ('second@example.com', '2026-02-01');`);
+  await db.exec(schema);
+  const rows = (await db.query('select email, role, level from procure.app_user order by email')).rows;
+  assert.deepEqual(rows, [{ email: 'first@example.com', role: 'admin', level: 0 }, { email: 'second@example.com', role: 'operate', level: 0 }]);
+  await db.query("insert into procure.app_user (email) values ('new@example.com')");
+  assert.equal((await db.query("select role from procure.app_user where email = 'new@example.com'")).rows[0].role, 'read');
 });

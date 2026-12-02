@@ -55,6 +55,10 @@ const FUNCTIONS = {
   po_get: [['p_id', 'bigint'], ['p_as_of', 'timestamptz']],
   po_create: [['p', 'jsonb']],
   po_update: [['p_id', 'bigint'], ['p', 'jsonb']],
+  po_admin_get: [],
+  po_admin_save_user: [['p', 'jsonb']],
+  po_admin_remove_user: [['p_email', 'text']],
+  po_admin_save_limits: [['p', 'jsonb']],
 };
 
 // The only files served. Nothing else in the folder (server/.env, local/, db/, the rest of

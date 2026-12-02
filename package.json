@@ -5,8 +5,9 @@
   "description": "Silfab Procure purchase orders: web front end on a local PostgreSQL database",
   "type": "module",
   "scripts": {
-    "start": "node server/server.js",
+    "start": "node --use-system-ca server/server.js",
     "test": "node --test test/*.test.mjs",
+    "users": "node --env-file=server/.env tools/users.mjs",
     "tunnel": "powershell -NoProfile -ExecutionPolicy Bypass -File tools/start-tunnel.ps1"
   },
   "devDependencies": {

@@ -159,7 +159,8 @@
       e.data = body.details ? { entered_at: body.details } : null;
       // body.code 'auth' = the server could not verify a Microsoft sign-in; otherwise it is the database's access check.
       if (e.status === 401) showGate(auth.enabled && body.code === 'auth' ? 'signin' : 'denied', e.message);
-      if (e.status === 403) showGate('denied', e.message);
+      // 403 with details 'role' = signed in and on the list, but this role may not do that (no gate).
+      if (e.status === 403 && body.details !== 'role') showGate('denied', e.message);
       throw e;
     }
     return body.data;
@@ -171,6 +172,10 @@
     get: (id, asOf) => rpc('po_get', { p_id: id, p_as_of: asOf }),
     create: (body) => rpc('po_create', { p: body }),
     update: (id, body) => rpc('po_update', { p_id: id, p: body }),
+    adminGet: () => rpc('po_admin_get'),
+    adminSaveUser: (p) => rpc('po_admin_save_user', { p }),
+    adminRemoveUser: (email) => rpc('po_admin_remove_user', { p_email: email }),
+    adminSaveLimits: (limits) => rpc('po_admin_save_limits', { p: { limits } }),
     verify: () => rpc('po_verify_audit'),
     whoami: () => rpc('po_whoami'),
   };
@@ -192,12 +197,17 @@
     saving: false,
     saveError: null,
     loadSeq: 0,
+    me: null,              // po_whoami(): { email, role, level, approval }
   };
   const slider = { min: 0, max: 1 }; // seconds
   let keySeq = 0;
   let refreshTimer = null;
 
   const isHistory = () => state.asOf !== null;
+  const canEdit = () => state.me?.role === 'operate' || state.me?.role === 'admin';
+  const isAdmin = () => state.me?.role === 'admin';
+  // Existing POs are read-only when viewing the past, or for people with Read access.
+  const readOnly = (creating) => !creating && (isHistory() || !canEdit());
   const asOfIso = () => (isHistory() ? new Date(state.asOf).toISOString() : null);
 
   // ---------- draft & change tracking ----------
@@ -454,7 +464,7 @@
       el.innerHTML = `<div class="detail-scroll"><div class="empty">
         <h2>${state.list.length ? 'Select a purchase order' : 'Create your first purchase order'}</h2>
         <p>${state.list.length ? 'Pick one from the list to view, edit or see its history.' : 'All you need is a name and a unit cost for one line.'}</p>
-        ${isHistory() ? '' : '<button class="btn primary" data-act="new">+ New PO</button>'}
+        ${isHistory() || !canEdit() ? '' : '<button class="btn primary" data-act="new">+ New PO</button>'}
       </div></div>`;
       return;
     }
@@ -473,7 +483,7 @@
 
   function renderEditor(el, po) {
     const creating = !po;
-    const ro = !creating && isHistory();
+    const ro = readOnly(creating);
     const d = state.draft;
     const future = d.effective_date && d.effective_date > todayLocal();
 
@@ -493,7 +503,8 @@
             <div class="sub" id="lineCountTop"></div>
           </div>
         </div>
-        ${ro ? `<div class="history-banner">Showing <b>${esc(po.po_number)}</b> exactly as it was recorded on <b>${esc(fmtTs(state.asOf))}</b>. Read-only — <button class="link" data-act="latest">return to latest</button> to edit.</div>` : ''}
+        ${ro && !isHistory() ? '<div class="history-banner">You have <b>Read</b> access, so purchase orders are view-only. Ask an administrator if you need to create or edit them.</div>' : ''}
+        ${ro && isHistory() ? `<div class="history-banner">Showing <b>${esc(po.po_number)}</b> exactly as it was recorded on <b>${esc(fmtTs(state.asOf))}</b>. Read-only — <button class="link" data-act="latest">return to latest</button> to edit.</div>` : ''}
 
         <section class="card">
           <div class="card-title">
@@ -563,7 +574,7 @@
     if (!body) return;
     const d = state.draft;
     const creating = state.mode === 'create';
-    const ro = !creating && isHistory();
+    const ro = readOnly(creating);
     const activeCount = d.lines.filter((l) => !l.removed).length;
     let nextNum = Math.max(0, ...d.lines.filter((l) => !l.isNew).map((l) => l.line_number)) + 1;
     const rows = [];
@@ -815,7 +826,7 @@
   }
 
   function startCreate() {
-    if (isHistory() || !confirmDiscard()) return;
+    if (isHistory() || !canEdit() || !confirmDiscard()) return;
     state.mode = 'create';
     state.saveError = null;
     state.note = '';
@@ -979,6 +990,260 @@
     initAuth();
   }
 
+  // ---------- admin page ----------
+  // Users (role + level), approval limits by level, and the append-only change log. Admins only;
+  // the database checks the role again on every call.
+  const ROLES = [
+    ['read', 'Read', 'View purchase orders and their history'],
+    ['operate', 'Operate', 'Also create and edit purchase orders'],
+    ['admin', 'Admin', 'Also manage users and approval limits'],
+  ];
+  const roleLabel = (r) => (ROLES.find((x) => x[0] === r) || [r, r])[1];
+  const admin = { data: null, error: null, limits: [], busy: false };
+
+  // Same rule as procure.approval_for(): the highest limit among the rows the level reaches.
+  function approvalFor(level, limits) {
+    const reach = limits.filter((l) => l.min_level !== '' && Number(l.min_level) <= Number(level));
+    if (!reach.length) return { can_approve: false, max_amount: 0 };
+    if (reach.some((l) => l.max_amount === null || l.max_amount === '')) return { can_approve: true, max_amount: null };
+    return { can_approve: true, max_amount: Math.max(...reach.map((l) => Number(l.max_amount))) };
+  }
+  const approvalText = (a) => (!a.can_approve ? '<span class="dim">Cannot approve</span>'
+    : a.max_amount === null ? 'Any amount' : `Up to ${money(a.max_amount)}`);
+
+  function limitsSummary(limits) {
+    const rows = limits.filter((l) => l.min_level !== '').map((l) => ({ ...l, min_level: Number(l.min_level) }))
+      .sort((a, b) => a.min_level - b.min_level);
+    if (!rows.length) return 'No limits set, so nobody can approve purchase orders.';
+    const parts = [`Below level ${rows[0].min_level}: cannot approve`];
+    rows.forEach((r, i) => {
+      const upTo = rows[i + 1] ? rows[i + 1].min_level - 1 : null;
+      const range = upTo === null ? `Level ${r.min_level}+` : upTo === r.min_level ? `Level ${r.min_level}` : `Levels ${r.min_level}–${upTo}`;
+      parts.push(`${range}: ${approvalText(approvalFor(r.min_level, rows)).replace(/<[^>]+>/g, '')}`);
+    });
+    return parts.join(' · ');
+  }
+
+  const fmtLimits = (ls) => (ls?.length ? ls.map((l) => `${l.min_level}: ${l.max_amount === null ? 'no limit' : money(l.max_amount)}`).join(', ') : 'none');
+  function logText(c) {
+    const o = c.old_value, n = c.new_value, who = `<b>${esc(c.entity_key)}</b>`;
+    if (c.entity === 'approval_limits') return `Approval limits changed from ${esc(fmtLimits(o))} to <b>${esc(fmtLimits(n))}</b>`;
+    if (c.action === 'add') return `Added ${who} as ${esc(roleLabel(n.role))}, level ${esc(n.level)}`;
+    if (c.action === 'remove') return `Removed ${who} (was ${esc(roleLabel(o.role))}, level ${esc(o.level)})`;
+    const bits = [];
+    if (o.role !== n.role) bits.push(`role ${esc(roleLabel(o.role))} → <b>${esc(roleLabel(n.role))}</b>`);
+    if (o.level !== n.level) bits.push(`level ${esc(o.level)} → <b>${esc(n.level)}</b>`);
+    return `Changed ${who}: ${bits.join(', ')}`;
+  }
+
+  const roleSelect = (attr, value) => `<select ${attr} aria-label="Role">${ROLES.map(([v, l, t]) =>
+    `<option value="${v}" title="${esc(t)}" ${v === value ? 'selected' : ''}>${l}</option>`).join('')}</select>`;
+
+  function renderAdmin() {
+    const el = $('#adminView');
+    if (!admin.data) {
+      el.innerHTML = `<div class="admin-wrap"><div class="admin-head"><button class="btn" data-adm="back">← Purchase orders</button><h2>Admin</h2></div>
+        <div class="card"><p class="${admin.error ? 'err' : 'ver'}">${esc(admin.error ? admin.error.message : 'Loading…')}</p></div></div>`;
+      return;
+    }
+    const { users, log } = admin.data;
+    const saved = admin.data.limits;
+    const limitsDirty = JSON.stringify(admin.limits.map((l) => [String(l.min_level), String(l.max_amount ?? '')]))
+      !== JSON.stringify(saved.map((l) => [String(l.min_level), String(l.max_amount ?? '')]));
+    el.innerHTML = `<div class="admin-wrap">
+      <div class="admin-head"><button class="btn" data-adm="back">← Purchase orders</button><h2>Admin</h2></div>
+
+      <section class="card">
+        <div class="card-title"><h3>Users</h3><span class="sub">${users.length === 1 ? '1 person' : users.length + ' people'} · only people on this list can use Silfab Procure</span></div>
+        <p class="help"><b>Read</b>: view purchase orders and their history. <b>Operate</b>: also create and edit them. <b>Admin</b>: also manage this page.
+          <b>Level</b> decides what someone can approve, using the approval limits below.</p>
+        <div class="table-wrap"><table class="admin-table users">
+          <colgroup><col><col class="c-role"><col class="c-level"><col class="c-appr"><col class="c-added"><col class="c-uact"></colgroup>
+          <thead><tr><th>Email</th><th>Role</th><th class="num">Level</th><th>Can approve</th><th>Added</th><th></th></tr></thead>
+          <tbody>${users.map((u) => `<tr data-email="${esc(u.email)}">
+            <td class="email">${esc(u.email)}${u.email === state.me.email ? ' <span class="badge muted">you</span>' : ''}</td>
+            <td>${roleSelect('data-u="role"', u.role)}</td>
+            <td class="num"><input type="number" data-u="level" min="0" max="100" step="1" value="${esc(u.level)}" aria-label="Level"></td>
+            <td data-approve>${approvalText(approvalFor(u.level, saved))}</td>
+            <td class="dim">${esc(fmtDate(String(u.added_at).slice(0, 10)))}</td>
+            <td class="act"><button class="btn tiny primary" data-adm="save-user" hidden>Save</button>
+              <button class="btn tiny" data-adm="remove-user">Remove</button></td>
+          </tr>`).join('')}</tbody>
+          <tfoot><tr class="add-user">
+            <td><input type="email" id="newEmail" placeholder="person@company.com" autocomplete="off" aria-label="New user email"></td>
+            <td>${roleSelect('id="newRole"', 'read')}</td>
+            <td class="num"><input type="number" id="newLevel" min="0" max="100" step="1" value="0" aria-label="New user level"></td>
+            <td id="newApprove">${approvalText(approvalFor(0, saved))}</td>
+            <td></td>
+            <td class="act"><button class="btn tiny primary" data-adm="add-user">Add</button></td>
+          </tr></tfoot>
+        </table></div>
+      </section>
+
+      <section class="card">
+        <div class="card-title"><h3>Approval limits</h3><span class="sub">by level</span></div>
+        <p class="help">Someone can approve a purchase order if its total is within the highest limit their level reaches.
+          Leave the amount blank for no limit.</p>
+        <table class="admin-table limits">
+          <thead><tr><th class="num">Level at least</th><th class="num">Can approve up to</th><th></th></tr></thead>
+          <tbody>${admin.limits.map((l, i) => `<tr data-i="${i}">
+            <td class="num"><input type="number" data-l="min_level" min="0" max="100" step="1" value="${esc(l.min_level)}" aria-label="Minimum level"></td>
+            <td class="num"><input type="number" data-l="max_amount" min="0" step="0.01" value="${esc(l.max_amount ?? '')}" placeholder="No limit" aria-label="Maximum amount"></td>
+            <td class="act"><button class="icon-btn" data-adm="del-limit" title="Remove this limit" aria-label="Remove limit">&times;</button></td>
+          </tr>`).join('')}</tbody>
+        </table>
+        <div class="add-row"><button class="btn ghost" data-adm="add-limit">+ Add limit</button></div>
+        <p class="limits-summary" id="limitsSummary">${esc(limitsSummary(admin.limits))}</p>
+        <div class="admin-actions">
+          <button class="btn" data-adm="reset-limits" ${limitsDirty ? '' : 'disabled'}>Discard</button>
+          <button class="btn primary" data-adm="save-limits" ${limitsDirty && !admin.busy ? '' : 'disabled'}>Save limits</button>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="card-title"><h3>Change log</h3><span class="sub">every change on this page, newest first · cannot be edited or deleted</span></div>
+        ${log.length ? `<ul class="admin-log">${log.map((c) => `<li><span class="when">${esc(fmtTs(c.changed_at))}</span>
+          <span class="what">${logText(c)}</span><span class="by">by ${esc(c.changed_by)}</span></li>`).join('')}</ul>`
+          : '<p class="dim">No changes yet.</p>'}
+      </section>
+    </div>`;
+  }
+
+  async function loadAdmin() {
+    admin.error = null;
+    try {
+      admin.data = await backend.adminGet();
+      admin.limits = admin.data.limits.map((l) => ({ min_level: l.min_level, max_amount: l.max_amount }));
+    } catch (e) {
+      admin.data = null;
+      admin.error = e;
+    }
+    renderAdmin();
+  }
+
+  function showAdmin(on) {
+    on = on && isAdmin();
+    if (on && !document.body.classList.contains('admin-mode') && !confirmDiscard()) return;
+    document.body.classList.toggle('admin-mode', on);
+    $('#adminView').hidden = !on;
+    $('#adminBtn')?.classList.toggle('active', on);
+    if (on) {
+      if (location.hash !== '#admin') history.pushState(null, '', '#admin');
+      admin.data = null;
+      renderAdmin();
+      loadAdmin();
+    } else if (location.hash === '#admin') {
+      history.replaceState(null, '', state.selectedId ? `#po=${state.selectedId}` : location.pathname + location.search);
+    }
+  }
+
+  // After changing your own role, re-read it: an ex-admin leaves this page, a Read user loses editing.
+  async function refreshMe() {
+    state.me = await backend.whoami();
+    applyRole();
+    if (!isAdmin()) showAdmin(false);
+    if (state.draft) renderDetail();
+  }
+
+  async function adminCall(fn, okMsg, touchesMe) {
+    if (admin.busy) return;
+    admin.busy = true;
+    try {
+      const r = await fn();
+      toast(r?.changed === false ? 'Nothing changed' : okMsg);
+      if (touchesMe) await refreshMe();
+      if (isAdmin()) await loadAdmin();
+    } catch (e) {
+      toast(e.message, true);
+    } finally {
+      admin.busy = false;
+    }
+  }
+
+  function onAdminInput(e) {
+    const t = e.target;
+    const row = t.closest('tr[data-email]');
+    if (row && t.dataset.u) {
+      const u = admin.data.users.find((x) => x.email === row.dataset.email);
+      const role = row.querySelector('[data-u="role"]').value;
+      const level = row.querySelector('[data-u="level"]').value;
+      row.querySelector('[data-adm="save-user"]').hidden = role === u.role && String(level) === String(u.level);
+      row.querySelector('[data-approve]').innerHTML = approvalText(approvalFor(level, admin.data.limits));
+      return;
+    }
+    if (t.id === 'newLevel') { $('#newApprove').innerHTML = approvalText(approvalFor(t.value, admin.data.limits)); return; }
+    const lr = t.closest('tr[data-i]');
+    if (lr && t.dataset.l) {
+      admin.limits[Number(lr.dataset.i)][t.dataset.l] = t.value;
+      $('#limitsSummary').textContent = limitsSummary(admin.limits);
+      const dirty = JSON.stringify(admin.limits.map((l) => [String(l.min_level), String(l.max_amount ?? '')]))
+        !== JSON.stringify(admin.data.limits.map((l) => [String(l.min_level), String(l.max_amount ?? '')]));
+      document.querySelector('[data-adm="save-limits"]').disabled = !dirty;
+      document.querySelector('[data-adm="reset-limits"]').disabled = !dirty;
+    }
+  }
+
+  function onAdminClick(e) {
+    const b = e.target.closest('[data-adm]');
+    if (!b || b.disabled) return;
+    const row = b.closest('tr[data-email]');
+    const email = row?.dataset.email;
+    switch (b.dataset.adm) {
+      case 'back': showAdmin(false); break;
+      case 'save-user': {
+        const role = row.querySelector('[data-u="role"]').value;
+        const level = row.querySelector('[data-u="level"]').value;
+        adminCall(() => backend.adminSaveUser({ mode: 'update', email, role, level }), `Saved ${email}`, email === state.me.email);
+        break;
+      }
+      case 'remove-user':
+        if (!confirm(`Remove ${email}?\n\nThey lose access right away. Their past changes stay in the audit trail.`)) return;
+        adminCall(() => backend.adminRemoveUser(email), `Removed ${email}`, email === state.me.email);
+        break;
+      case 'add-user': {
+        const newEmail = $('#newEmail').value.trim().toLowerCase();
+        if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(newEmail)) { $('#newEmail').classList.add('invalid'); $('#newEmail').focus(); toast('Enter a valid email address.', true); return; }
+        adminCall(() => backend.adminSaveUser({ mode: 'add', email: newEmail, role: $('#newRole').value, level: $('#newLevel').value }), `Added ${newEmail}`, false);
+        break;
+      }
+      case 'add-limit': {
+        const top = Math.max(0, ...admin.limits.map((l) => Number(l.min_level) || 0));
+        admin.limits.push({ min_level: Math.min(100, top + 1), max_amount: '' });
+        renderAdmin();
+        document.querySelector(`tr[data-i="${admin.limits.length - 1}"] [data-l="min_level"]`)?.focus();
+        break;
+      }
+      case 'del-limit':
+        admin.limits.splice(Number(b.closest('tr[data-i]').dataset.i), 1);
+        renderAdmin();
+        break;
+      case 'reset-limits':
+        admin.limits = admin.data.limits.map((l) => ({ min_level: l.min_level, max_amount: l.max_amount }));
+        renderAdmin();
+        break;
+      case 'save-limits':
+        adminCall(() => backend.adminSaveLimits(admin.limits), 'Approval limits saved', true);
+        break;
+    }
+  }
+
+  function initAdmin() {
+    const el = $('#adminView');
+    el.addEventListener('input', onAdminInput);
+    el.addEventListener('change', onAdminInput);
+    el.addEventListener('click', onAdminClick);
+    el.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && e.target.closest('tr.add-user')) document.querySelector('[data-adm="add-user"]').click();
+    });
+    window.addEventListener('popstate', () => showAdmin(location.hash === '#admin'));
+  }
+
+  // Show or hide what depends on the signed-in person's role.
+  function applyRole() {
+    $('#newPo').hidden = !canEdit();
+    renderUser();
+  }
+
   // ---------- access check ----------
   // With Microsoft sign-in on, the server reads your email from a verified Microsoft token;
   // without it, the server uses SILFAB_USER_EMAIL. Either way the database checks that email
@@ -1016,9 +1281,11 @@
     document.body.classList.remove('gated');
   }
 
-  function renderUser(email) {
-    $('#userBox').innerHTML = email
-      ? `<span class="user-email" title="Saves are recorded as this person">${esc(email)}</span>${auth.canSignOut() ? '<button class="btn tiny" id="signOut">Sign out</button>' : ''}`
+  function renderUser() {
+    const me = state.me;
+    $('#userBox').innerHTML = me?.email
+      ? `${isAdmin() ? `<button class="btn tiny${document.body.classList.contains('admin-mode') ? ' active' : ''}" id="adminBtn" title="Manage users, roles, levels and approval limits">Admin</button>` : ''}
+        <span class="user-email" title="Saves are recorded as this person">${esc(me.email)}</span>${me.role ? `<span class="badge muted" title="Your role${me.level ? ' and level' : ''}">${esc(roleLabel(me.role))}${me.level ? ' · L' + esc(me.level) : ''}</span>` : ''}${auth.canSignOut() ? '<button class="btn tiny" id="signOut">Sign out</button>' : ''}`
       : '';
   }
 
@@ -1039,7 +1306,8 @@
       if (e.status !== 401 && e.status !== 403) showGate('offline', e.message);
       return; // rpc() has already shown the sign-in or no-access screen
     }
-    renderUser(who.email);
+    state.me = who;
+    renderUser();
     if (!who.allowed) {
       showGate('denied', who.email
         ? `${who.email} is not on the access list for Silfab Procure. Ask an administrator to add you.`
@@ -1047,6 +1315,8 @@
       return;
     }
     hideGate();
+    applyRole();
+    if (location.hash === '#admin') showAdmin(true);
     if (booted) return;
     booted = true;
     renderDetail();
@@ -1069,7 +1339,9 @@
     });
     $('#userBox').addEventListener('click', (e) => {
       if (e.target.id === 'signOut' && confirmDiscard()) auth.signOut();
+      if (e.target.id === 'adminBtn') showAdmin(!document.body.classList.contains('admin-mode'));
     });
+    initAdmin();
     checkAccess();
   }
 

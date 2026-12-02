@@ -53,12 +53,28 @@ People sign in with their Microsoft 365 work account. Inside Teams this happens 
 
 If `AZURE_*` is left empty, the server works on this PC only, with no sign-in, and records every save as `SILFAB_USER_EMAIL`.
 
-The access list decides who gets in. To add or remove someone:
+The access list decides who gets in. Anyone can reach the sign-in screen, but only people whose Microsoft email is on the list see any data. Everyone else gets a "No access" screen.
 
-```sql
-insert into procure.app_user (email) values ('person@company.com');
-delete from procure.app_user where email = 'person@company.com';  -- their history stays in the audit trail
+Each person on the list has a **role** and a **level**:
+
+| Role | Can |
+|---|---|
+| Read | View purchase orders and their history |
+| Operate | Also create and edit purchase orders |
+| Admin | Also open the **Admin** page to manage people, roles, levels and approval limits |
+
+The level (0–100) decides what someone may approve. The approval limits table, edited on the Admin page, maps levels to the largest PO total they may approve. It starts as: level 32+ up to 5,000, level 35+ up to 20,000, and level 40+ any amount. Below the lowest level, someone cannot approve. The database checks the role on every call, so hiding buttons is not the only protection. There must always be at least one Admin. Every change on the Admin page goes into an append-only change log.
+
+Admins manage people on the Admin page. On this PC you can also use the command line, which is the way back in if nobody can reach the Admin page:
+
+```powershell
+npm run users                                                    # show the list
+npm run users -- add person@company.com --role operate --level 35
+npm run users -- set person@company.com --role admin             # change role and/or level
+npm run users -- remove person@company.com                       # their history stays in the audit trail
 ```
+
+New people default to Read, level 0. Changes take effect on the person's next page load. No restart is needed.
 
 ## Development
 
