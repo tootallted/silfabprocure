@@ -22,7 +22,9 @@ function Test-Server {
 function Start-Server {
   if (Test-Server) { Log 'Server already answering on port 8490; not starting another.'; return $null }
   Log 'Starting server.'
-  Start-Process -FilePath $node -ArgumentList 'server/server.js' -WorkingDirectory $root -WindowStyle Hidden -PassThru `
+  # --use-system-ca: trust the Windows certificate store. This network re-signs HTTPS with a local
+  # root certificate, and without it Node cannot fetch Microsoft's sign-in keys, so every sign-in fails.
+  Start-Process -FilePath $node -ArgumentList '--use-system-ca', 'server/server.js' -WorkingDirectory $root -WindowStyle Hidden -PassThru `
     -RedirectStandardOutput (Join-Path $logs 'server.log') -RedirectStandardError (Join-Path $logs 'server-error.log')
 }
 
